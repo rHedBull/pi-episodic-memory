@@ -16,8 +16,23 @@ export interface IndexProgress {
 	newChunks: number;
 }
 
-const SESSIONS_DIR = path.join(os.homedir(), ".pi", "agent", "sessions");
-const DB_DIR = path.join(os.homedir(), ".pi", "agent", "episodic-memory");
+// Sessions are always stored in the global ~/.pi/agent/sessions/ regardless of
+// Sessions are scoped to the active agent dir, matching how pi stores them.
+// - Custom env (PI_CODING_AGENT_DIR set): <agentDir>/sessions/
+// - Default (~/.pi/agent): ~/.pi/agent/sessions/
+const SESSIONS_DIR = process.env.PI_CODING_AGENT_DIR
+	? path.join(process.env.PI_CODING_AGENT_DIR, "sessions")
+	: path.join(os.homedir(), ".pi", "agent", "sessions");
+
+// DB is scoped to the active agent dir so each isolated pi environment keeps its
+// own index.
+// - Custom env (PI_CODING_AGENT_DIR set): <agentDir>/.pi/episodic-memory/index.db
+//   (.pi/ is gitignored in repo-based agent dirs like pi-ult)
+// - Default (~/.pi/agent): ~/.pi/agent/episodic-memory/index.db
+//   (preserves the original location for standard pi installs)
+const DB_DIR = process.env.PI_CODING_AGENT_DIR
+	? path.join(process.env.PI_CODING_AGENT_DIR, ".pi", "episodic-memory")
+	: path.join(os.homedir(), ".pi", "agent", "episodic-memory");
 export const DB_PATH = path.join(DB_DIR, "index.db");
 
 export { SESSIONS_DIR };
@@ -67,47 +82,81 @@ export async function indexNewSessions(
 
 		// Parse the session file
 		const parsed = parseSessionFile(file.path);
-		if (!parsed || parsed.messages.length === 0) {
+		if (!parsed) {
+			// null means read error — file may be mid-open or temporarily locked.
+			// Don't mark as indexed; retry next session.
+			console.error(`Failed to read session file, will retry: ${file.path}`);
+			continue;
+		}
+
+		if (parsed.skippedLines > 0) {
+			console.warn(`${file.path}: skipped ${parsed.skippedLines} malformed line(s), indexing partial session`);
+		}
+
+		if (!parsed.session) {
+			// File was readable but had no session header — no way to attribute chunks.
+			// Mark as indexed so we don't retry a permanently headerless file forever.
+			if (parsed.skippedLines > 0) {
+				console.warn(`${file.path}: no session header found, skipping`);
+			}
 			db.markFileIndexed(file.path, file.stat.mtimeMs, file.stat.size);
 			continue;
 		}
 
-		// Remove old data if reindexing
-		db.removeFile(file.path);
+		if (parsed.messages.length === 0) {
+			// Valid session record but no messages — mark indexed and skip
+			db.markFileIndexed(file.path, file.stat.mtimeMs, file.stat.size);
+			continue;
+		}
 
 		// Chunk the messages
 		const chunks = chunkMessages(parsed.session, parsed.messages);
 
-		// Embed and store each chunk
+		// Phase 1: embed all chunks into memory first.
+		// Do NOT touch the DB yet — if any embed fails, the existing index is preserved.
+		type EmbeddedChunk = { chunk: (typeof chunks)[number]; embeddingBuf: Buffer };
+		const embedded: EmbeddedChunk[] = [];
+		let embedError: unknown = null;
+
 		for (const chunk of chunks) {
 			try {
 				const embedding = await embed(chunk.text);
-				const embeddingBuf = serializeEmbedding(embedding);
-
-				db.transaction(() => {
-					db.insertChunk(
-						chunk.session.id,
-						chunk.session.filePath,
-						chunk.session.project,
-						chunk.session.cwd,
-						chunk.chunkIndex,
-						chunk.text,
-						chunk.startTime,
-						chunk.endTime,
-						chunk.session.timestamp,
-						embeddingBuf,
-					);
-				});
-
-				chunksIndexed++;
+				embedded.push({ chunk, embeddingBuf: serializeEmbedding(embedding) });
 			} catch (err) {
-				// Skip chunks that fail to embed, don't block the whole file
+				embedError = err;
 				console.error(`Failed to embed chunk ${chunk.chunkIndex} of ${file.path}:`, err);
+				break; // abort remaining chunks — whole file will retry
 			}
 		}
 
-		// Mark file as indexed
-		db.markFileIndexed(file.path, file.stat.mtimeMs, file.stat.size);
+		if (embedError) {
+			// Embedding failed — leave existing DB data intact so previously indexed
+			// content remains searchable. File will be retried on next session start.
+			console.error(`Skipping DB write for ${file.path} — existing index preserved, will retry`);
+			continue;
+		}
+
+		// Phase 2: all embeddings succeeded — atomically replace old data and insert new.
+		db.transaction(() => {
+			db.removeFile(file.path);
+			for (const { chunk, embeddingBuf } of embedded) {
+				db.insertChunk(
+					chunk.session.id,
+					chunk.session.filePath,
+					chunk.session.project,
+					chunk.session.cwd,
+					chunk.chunkIndex,
+					chunk.text,
+					chunk.startTime,
+					chunk.endTime,
+					chunk.session.timestamp,
+					embeddingBuf,
+				);
+			}
+			db.markFileIndexed(file.path, file.stat.mtimeMs, file.stat.size);
+		});
+
+		chunksIndexed += embedded.length;
 		filesIndexed++;
 	}
 

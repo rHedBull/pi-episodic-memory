@@ -91,7 +91,11 @@ export default function (pi: ExtensionAPI) {
 			),
 			project: Type.Optional(
 				Type.String({
-					description: "Filter to a specific project directory name.",
+					description:
+						"Filter to a specific project by short repo name (e.g. 'pi-ult'). " +
+						"Matches any stored project ending in that name. " +
+						"Note: full decoded paths (e.g. 'Volumes/4/GitHub/pi-ult') are not supported — " +
+						"use the short repo name only.",
 				}),
 			),
 			after: Type.Optional(
@@ -124,11 +128,7 @@ export default function (pi: ExtensionAPI) {
 					details: { resultCount: results.length },
 				};
 			} catch (err) {
-				return {
-					content: [{ type: "text", text: `Search failed: ${err}` }],
-					isError: true,
-					details: {},
-				};
+				throw new Error(`Search failed: ${err}`);
 			}
 		},
 	});
@@ -159,12 +159,8 @@ export default function (pi: ExtensionAPI) {
 			try {
 				const { parseSessionFile } = await import("./parser.js");
 				const parsed = parseSessionFile(params.sessionFile);
-				if (!parsed) {
-					return {
-						content: [{ type: "text", text: "Could not parse session file." }],
-						isError: true,
-						details: {},
-					};
+				if (!parsed || !parsed.session) {
+					throw new Error("Could not parse session file.");
 				}
 
 				const maxMsgs = params.maxMessages || 30;
@@ -190,11 +186,7 @@ export default function (pi: ExtensionAPI) {
 					details: { totalMessages: parsed.messages.length, shown: messages.length },
 				};
 			} catch (err) {
-				return {
-					content: [{ type: "text", text: `Failed to show conversation: ${err}` }],
-					isError: true,
-					details: {},
-				};
+				throw new Error(`Failed to show conversation: ${err}`);
 			}
 		},
 	});
